@@ -138,6 +138,173 @@ function sampleFractalNoise4D(
   return ampSum > 0 ? sum / ampSum : 0
 }
 
+function sampleRidgedNoise3D(
+  x: number,
+  y: number,
+  z: number,
+  frequency: number,
+  octaves: number,
+  noise3D: (x: number, y: number, z: number) => number,
+) {
+  let sum = 0
+  let amp = 1
+  let freq = frequency
+  let ampSum = 0
+  let prev = 1
+
+  for (let o = 0; o < octaves; o++) {
+    let n = noise3D(x * freq, y * freq, z * freq)
+    n = 1 - Math.abs(n)
+    n = n * n * prev
+    sum += n * amp
+    prev = n
+    ampSum += amp
+    amp *= 0.45
+    freq *= 2.3
+  }
+
+  return ampSum > 0 ? sum / ampSum : 0
+}
+
+function addSphericalUVs(geom: THREE.BufferGeometry) {
+  const pos = geom.getAttribute('position') as THREE.BufferAttribute
+  const uvs = new Float32Array(pos.count * 2)
+
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i)
+    const y = pos.getY(i)
+    const z = pos.getZ(i)
+    const r = Math.hypot(x, y, z) || 1
+
+    uvs[i * 2] = 0.5 + Math.atan2(z / r, x / r) / (2 * Math.PI)
+    uvs[i * 2 + 1] = 0.5 - Math.asin(y / r) / Math.PI
+  }
+
+  geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
+}
+
+function createShredBumpMap(rngSeed = 42): THREE.CanvasTexture {
+  const size = 512
+  const rng = mulberry32(rngSeed)
+  const canvas = document.createElement('canvas')
+  canvas.width = size
+  canvas.height = size
+  const ctx = canvas.getContext('2d')!
+
+  ctx.fillStyle = '#808080'
+  ctx.fillRect(0, 0, size, size)
+
+  for (let i = 0; i < 200; i++) {
+    const x = rng() * size
+    const y = rng() * size
+    const angle = rng() * Math.PI * 2
+    const len = 10 + rng() * 60
+
+    ctx.beginPath()
+    ctx.moveTo(x, y)
+    ctx.lineTo(x + Math.cos(angle) * len, y + Math.sin(angle) * len)
+
+    const dark = 40 + rng() * 60
+    ctx.strokeStyle = `rgba(${dark}, ${dark}, ${dark}, ${0.2 + rng() * 0.35})`
+    ctx.lineWidth = 0.3 + rng() * 1.2
+    ctx.stroke()
+  }
+
+  for (let i = 0; i < 60; i++) {
+    const x = rng() * size
+    const y = rng() * size
+    const angle = rng() * Math.PI * 2
+    const len = 8 + rng() * 35
+
+    ctx.beginPath()
+    ctx.moveTo(x, y)
+    ctx.lineTo(x + Math.cos(angle) * len, y + Math.sin(angle) * len)
+
+    const bright = 170 + rng() * 80
+    ctx.strokeStyle = `rgba(${bright}, ${bright}, ${bright}, ${0.15 + rng() * 0.25})`
+    ctx.lineWidth = 0.4 + rng() * 1.5
+    ctx.stroke()
+  }
+
+  const tex = new THREE.CanvasTexture(canvas)
+  tex.wrapS = THREE.RepeatWrapping
+  tex.wrapT = THREE.RepeatWrapping
+  return tex
+}
+
+function butterflyShape(nx: number, ny: number, nz: number): number {
+  const theta = Math.atan2(nx, ny)
+
+  const wingLobe = Math.pow(Math.abs(Math.sin(theta)), 0.55)
+
+  let wingProfile: number
+  if (ny > -0.05) {
+    const t = Math.min(Math.max((ny + 0.05) / 1.05, 0), 1)
+    wingProfile = 1.0 + 0.5 * Math.sin(t * Math.PI * 0.85)
+    if (t > 0.85) wingProfile *= 1 - (t - 0.85) / 0.15 * 0.4
+  } else {
+    const t = Math.min(Math.max((-ny - 0.05) / 0.95, 0), 1)
+    wingProfile = 0.8 + 0.4 * Math.sin(t * Math.PI * 0.75)
+    if (t > 0.7) wingProfile *= 1 - (t - 0.7) / 0.3 * 0.6
+  }
+
+  const notch = 1.0 - 0.3 * Math.exp(-ny * ny / 0.008)
+
+  const body = 0.15
+  const wing = wingLobe * wingProfile * notch * 1.4
+
+  const zFactor = Math.max(0, 1 - nz * nz)
+  const zSquash = 0.06 + 0.94 * Math.pow(zFactor, 0.7)
+
+  return (body + wing) * zSquash
+}
+
+function applyButterflyShape(surfaceState: BlobSurfaceState): Float32Array {
+  const { baseDirections, baseRadii } = surfaceState
+  const scales = new Float32Array(baseRadii.length)
+
+  for (let i = 0; i < baseRadii.length; i++) {
+    const off = i * 3
+    const scale = butterflyShape(
+      baseDirections[off], baseDirections[off + 1], baseDirections[off + 2],
+    )
+    scales[i] = scale
+    baseRadii[i] *= scale
+  }
+
+  return scales
+}
+
+function createAntennae(material: THREE.Material): {
+  group: THREE.Group
+  dispose: () => void
+} {
+  const group = new THREE.Group()
+  const geoms: THREE.BufferGeometry[] = []
+
+  for (const side of [-1, 1] as const) {
+    const curve = new THREE.CubicBezierCurve3(
+      new THREE.Vector3(side * 0.06, 0.30, 0),
+      new THREE.Vector3(side * 0.28, 1.10, 0.06),
+      new THREE.Vector3(side * 0.55, 1.50, -0.04),
+      new THREE.Vector3(side * 0.70, 1.75, 0),
+    )
+
+    const tubeGeom = new THREE.TubeGeometry(curve, 48, 0.025, 8, false)
+    const tube = new THREE.Mesh(tubeGeom, material)
+    group.add(tube)
+    geoms.push(tubeGeom)
+
+    const clubGeom = new THREE.SphereGeometry(0.045, 10, 10)
+    const club = new THREE.Mesh(clubGeom, material)
+    club.position.copy(curve.getPoint(1))
+    group.add(club)
+    geoms.push(clubGeom)
+  }
+
+  return { group, dispose: () => geoms.forEach(g => g.dispose()) }
+}
+
 function updateBlobSurface(
   geom: THREE.BufferGeometry,
   surfaceState: BlobSurfaceState,
@@ -148,6 +315,7 @@ function updateBlobSurface(
     time: number
     noise3D: (x: number, y: number, z: number) => number
     noise4D: (x: number, y: number, z: number, w: number) => number
+    shapeScales?: Float32Array
   },
 ) {
   const pos = geom.getAttribute('position') as THREE.BufferAttribute
@@ -199,11 +367,18 @@ function updateBlobSurface(
       2,
       opts.noise4D,
     )
+    const ridge = sampleRidgedNoise3D(
+      nx + 5.7, ny - 3.2, nz + 8.1,
+      detailFrequency * 1.6, 3, opts.noise3D,
+    )
+    const shredDisp = (ridge - 0.5) * detailAmplitude * 0.3
+
     const protrusion = Math.max(0, detail) * detailAmplitude * 1.4
     const recession = Math.min(0, detail) * detailAmplitude * 0.3
-    const displacement =
-      coarse * coarseAmplitude * pulse + protrusion + recession + swell * detailAmplitude * 0.4
-    const radius = baseRadius * pulse + displacement
+    const rawDisplacement =
+      coarse * coarseAmplitude * pulse + protrusion + recession + swell * detailAmplitude * 0.4 + shredDisp
+    const dispScale = opts.shapeScales ? opts.shapeScales[i] : 1
+    const radius = baseRadius * pulse + rawDisplacement * dispScale
 
     pos.setXYZ(i, nx * radius, ny * radius, nz * radius)
   }
@@ -255,6 +430,7 @@ export type BlobAppearanceOptions = {
   textureFrequencyTop?: number
   textureFrequencyBottom?: number
   textureOctaves?: number
+  butterfly?: boolean
 }
 
 const defaultAppearance: Required<BlobAppearanceOptions> = {
@@ -280,6 +456,7 @@ const defaultAppearance: Required<BlobAppearanceOptions> = {
   textureFrequencyTop: 1.75,
   textureFrequencyBottom: 1.95,
   textureOctaves: 4,
+  butterfly: false,
 }
 
 export function startBlobScene(options: BlobSceneOptions = {}): BlobSceneHandle {
@@ -336,8 +513,10 @@ export function startBlobScene(options: BlobSceneOptions = {}): BlobSceneHandle 
   const baseGeom = new THREE.SphereGeometry(radius, widthSeg, heightSeg)
   const geom = weldVerticesByPosition(baseGeom)
   baseGeom.dispose()
+  addSphericalUVs(geom)
 
   const surfaceState = createBlobSurfaceState(geom)
+  const shapeScales = appearance.butterfly ? applyButterflyShape(surfaceState) : undefined
   const textureAmount = (appearance.textureAmountTop + appearance.textureAmountBottom) * 0.5
   const textureFrequency =
     (appearance.textureFrequencyTop + appearance.textureFrequencyBottom) * 0.5
@@ -349,19 +528,26 @@ export function startBlobScene(options: BlobSceneOptions = {}): BlobSceneHandle 
     time: 0,
     noise3D,
     noise4D,
+    shapeScales,
   })
 
+  const shredBump = createShredBumpMap()
   const chromeMat = new THREE.MeshStandardMaterial({
     color: new THREE.Color(appearance.blobColor),
     metalness: appearance.metalness,
-    roughness: appearance.roughness,
+    roughness: appearance.roughness + 0.03,
     envMapIntensity: appearance.envMapIntensity,
+    bumpMap: shredBump,
+    bumpScale: 0.012,
   })
   const blob = new THREE.Mesh(geom, chromeMat)
   scene.add(blob)
 
+  const antennae = appearance.butterfly ? createAntennae(chromeMat) : null
+
   const pivot = new THREE.Group()
   pivot.add(blob)
+  if (antennae) pivot.add(antennae.group)
   pivot.scale.setScalar(appearance.blobScale)
   pivot.position.set(0, 0, 0)
   scene.add(pivot)
@@ -427,7 +613,6 @@ export function startBlobScene(options: BlobSceneOptions = {}): BlobSceneHandle 
     if (destroyed) return
     const t = clock.getElapsedTime()
 
-    // Keep the large lobes stable while smaller bumps pulse and migrate.
     updateBlobSurface(geom, surfaceState, {
       amplitude: textureAmount,
       frequency: textureFrequency,
@@ -435,6 +620,7 @@ export function startBlobScene(options: BlobSceneOptions = {}): BlobSceneHandle 
       time: t,
       noise3D,
       noise4D,
+      shapeScales,
     })
 
     pivot.rotation.y = t * appearance.spinSpeedY + dragRotateY
@@ -461,6 +647,8 @@ export function startBlobScene(options: BlobSceneOptions = {}): BlobSceneHandle 
       }
 
       geom.dispose()
+      antennae?.dispose()
+      shredBump.dispose()
       chromeMat.dispose()
       pmrem.dispose()
       envScene.dispose()
