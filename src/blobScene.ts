@@ -275,7 +275,46 @@ function applyButterflyShape(surfaceState: BlobSurfaceState): Float32Array {
   return scales
 }
 
-function createAntennae(material: THREE.Material): {
+function applyButterflyVertexColors(
+  geom: THREE.BufferGeometry,
+  surfaceState: BlobSurfaceState,
+  wingColors: { topLeft: THREE.Color; bottomLeft: THREE.Color; topRight: THREE.Color; bottomRight: THREE.Color },
+  bodyColor: THREE.Color,
+) {
+  const count = surfaceState.baseRadii.length
+  const colors = new Float32Array(count * 3)
+  const tmp = new THREE.Color()
+  const wingA = new THREE.Color()
+
+  for (let i = 0; i < count; i++) {
+    const nx = surfaceState.baseDirections[i * 3]
+    const ny = surfaceState.baseDirections[i * 3 + 1]
+    const wingAmount = Math.pow(Math.abs(nx), 0.4)
+
+    const vBlend = Math.min(1, Math.max(0, (ny + 0.15) / 0.30))
+
+    if (nx < 0) {
+      wingA.copy(wingColors.bottomLeft).lerp(wingColors.topLeft, vBlend)
+    } else {
+      wingA.copy(wingColors.bottomRight).lerp(wingColors.topRight, vBlend)
+    }
+
+    tmp.copy(bodyColor).lerp(wingA, wingAmount)
+
+    if (Math.abs(nx) < 0.12) {
+      const bodyBlend = 1 - Math.abs(nx) / 0.12
+      tmp.lerp(bodyColor, bodyBlend * 0.6)
+    }
+
+    colors[i * 3] = tmp.r
+    colors[i * 3 + 1] = tmp.g
+    colors[i * 3 + 2] = tmp.b
+  }
+
+  geom.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3))
+}
+
+function createAntennae(leftMat: THREE.Material, rightMat: THREE.Material): {
   group: THREE.Group
   dispose: () => void
 } {
@@ -283,6 +322,7 @@ function createAntennae(material: THREE.Material): {
   const geoms: THREE.BufferGeometry[] = []
 
   for (const side of [-1, 1] as const) {
+    const mat = side < 0 ? leftMat : rightMat
     const curve = new THREE.CubicBezierCurve3(
       new THREE.Vector3(side * 0.06, 0.30, 0),
       new THREE.Vector3(side * 0.28, 1.10, 0.06),
@@ -291,12 +331,12 @@ function createAntennae(material: THREE.Material): {
     )
 
     const tubeGeom = new THREE.TubeGeometry(curve, 48, 0.025, 8, false)
-    const tube = new THREE.Mesh(tubeGeom, material)
+    const tube = new THREE.Mesh(tubeGeom, mat)
     group.add(tube)
     geoms.push(tubeGeom)
 
     const clubGeom = new THREE.SphereGeometry(0.045, 10, 10)
-    const club = new THREE.Mesh(clubGeom, material)
+    const club = new THREE.Mesh(clubGeom, mat)
     club.position.copy(curve.getPoint(1))
     group.add(club)
     geoms.push(clubGeom)
@@ -532,8 +572,22 @@ export function startBlobScene(options: BlobSceneOptions = {}): BlobSceneHandle 
   })
 
   const shredBump = createShredBumpMap()
+
+  const wingColors = {
+    topLeft: new THREE.Color('#3ec8c8'),
+    bottomLeft: new THREE.Color('#5cc4b0'),
+    topRight: new THREE.Color('#b03a2a'),
+    bottomRight: new THREE.Color('#cc7a35'),
+  }
+  const bodyColor = new THREE.Color('#9a5528')
+
+  if (appearance.butterfly) {
+    applyButterflyVertexColors(geom, surfaceState, wingColors, bodyColor)
+  }
+
   const chromeMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color(appearance.blobColor),
+    color: appearance.butterfly ? 0xffffff : new THREE.Color(appearance.blobColor),
+    vertexColors: appearance.butterfly,
     metalness: appearance.metalness,
     roughness: appearance.roughness + 0.03,
     envMapIntensity: appearance.envMapIntensity,
@@ -543,7 +597,25 @@ export function startBlobScene(options: BlobSceneOptions = {}): BlobSceneHandle 
   const blob = new THREE.Mesh(geom, chromeMat)
   scene.add(blob)
 
-  const antennae = appearance.butterfly ? createAntennae(chromeMat) : null
+  let antLeftMat: THREE.MeshStandardMaterial | null = null
+  let antRightMat: THREE.MeshStandardMaterial | null = null
+  let antennae: { group: THREE.Group; dispose: () => void } | null = null
+
+  if (appearance.butterfly) {
+    antLeftMat = new THREE.MeshStandardMaterial({
+      color: wingColors.topLeft,
+      metalness: appearance.metalness,
+      roughness: appearance.roughness + 0.03,
+      envMapIntensity: appearance.envMapIntensity,
+    })
+    antRightMat = new THREE.MeshStandardMaterial({
+      color: wingColors.topRight,
+      metalness: appearance.metalness,
+      roughness: appearance.roughness + 0.03,
+      envMapIntensity: appearance.envMapIntensity,
+    })
+    antennae = createAntennae(antLeftMat, antRightMat)
+  }
 
   const pivot = new THREE.Group()
   pivot.add(blob)
@@ -648,6 +720,8 @@ export function startBlobScene(options: BlobSceneOptions = {}): BlobSceneHandle 
 
       geom.dispose()
       antennae?.dispose()
+      antLeftMat?.dispose()
+      antRightMat?.dispose()
       shredBump.dispose()
       chromeMat.dispose()
       pmrem.dispose()
